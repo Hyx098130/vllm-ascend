@@ -28,8 +28,11 @@ def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     return (values / scale).to(torch.float8_e4m3fn), scale
 
 
-def indexer_cache_views(packet: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each kernel page stores all E4M3 keys followed by their FP32 scales."""
+def indexer_cache_views(packet: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 key and FP32 scale views for planar or page-packed storage."""
+    if isinstance(packet, tuple):
+        keys, scales = packet
+        return keys, scales.squeeze(-1)
     pages, states, heads, width = packet.shape
     if heads != 1 or width != _HEAD_DIM + 4 or packet.dtype != torch.uint8:
         raise ValueError("Invalid FP8 indexer cache packet")
@@ -56,7 +59,7 @@ class QSAIndexerMetadataProtocol(Protocol):
 
 def qsa_select_paged_tokens_lightning_v2(
     query: torch.Tensor,
-    compressed_key_cache: torch.Tensor,
+    compressed_key_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     attn_metadata: QSAIndexerMetadataProtocol,
     token_topk: int,
     compress_ratio: int,
@@ -86,7 +89,8 @@ def qsa_select_paged_tokens_lightning_v2(
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
     # preserving storage, storage offset and the physical stride between pages.
-    compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
+    if isinstance(compressed_key_cache, torch.Tensor):
+        compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     # Request counts and packing buffers follow the QSA builder contract.
     # Leave operator input and tiling validation to the upstream implementation.
     rows = query.shape[0]
@@ -117,7 +121,7 @@ def qsa_select_paged_tokens_lightning_v2(
         cmp_ratio=compress_ratio,
     )
     block_topk = token_topk // compress_ratio
-    quantized = compressed_key_cache.dtype == torch.uint8
+    quantized = isinstance(compressed_key_cache, tuple) or compressed_key_cache.dtype == torch.uint8
     quant_args: tuple[torch.Tensor, ...] = ()
     quant_kwargs: dict[str, Any] = {}
     ops = torch.ops.cann_ops_transformer

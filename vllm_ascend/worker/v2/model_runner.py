@@ -110,6 +110,7 @@ from vllm_ascend.kv_trace.kv_trace_runner import install_trace
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.models.qwen4_exp.cache_config import QSAMXFP8Spec
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -540,6 +541,12 @@ class NPUModelRunner(GPUModelRunner):
                 self.pcp_manager.max_num_local_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
             metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
+            if any(
+                isinstance(group.kv_cache_spec, QSAMXFP8Spec) and group.kv_cache_spec.use_prefill_union
+                for groups in self.attn_groups
+                for group in groups
+            ):
+                self.block_tables.host_block_rows = {}
             initialize_kernel_block_table_buffers(
                 (group for groups in metadata_groups for group in groups),
                 max_metadata_reqs,
@@ -1187,6 +1194,13 @@ class NPUModelRunner(GPUModelRunner):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
+        host_rows = getattr(self.block_tables, "host_block_rows", None)
+        qsa_host_rows = None
+        if host_rows is not None and batch_req_state.has_prefill:
+            gathered = [host_rows.get(int(i)) for i in idx_mapping_np]
+            if all(row is not None for row in gathered):
+                qsa_host_rows = [row for row in gathered if row is not None]
+
         if num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
@@ -1196,6 +1210,7 @@ class NPUModelRunner(GPUModelRunner):
             num_reqs_after_padding=num_reqs_padded,
             idx_mapping=idx_mapping,
             idx_mapping_np=idx_mapping_np,
+            qsa_host_block_rows=qsa_host_rows,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
             num_scheduled_tokens=num_scheduled_tokens_upper_bound,

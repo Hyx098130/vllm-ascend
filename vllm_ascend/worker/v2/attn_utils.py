@@ -376,6 +376,7 @@ def build_attn_metadata(
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
     req_topk_buffer_slots: torch.Tensor | None = None,
+    qsa_host_block_rows: list[tuple[list[int], ...]] | None = None,
     req_topk_buffer_active: torch.Tensor | None = None,
     req_topk_buffer_stable_prefixes: torch.Tensor | None = None,
     copy_sfa_draft_index: int | None = None,
@@ -611,6 +612,17 @@ def build_attn_metadata(
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
             for variant_names, variant_common in metadata_variants:
+                if (
+                    qsa_host_block_rows is not None
+                    and isinstance(attn_group.kv_cache_spec, QSAMXFP8Spec)
+                    and attn_group.kernel_block_size == 128
+                ):
+                    block_size = attn_group.kv_cache_spec.block_size
+                    stride = attn_group.kernel_block_stride or block_size // 128
+                    variant_common = replace(
+                        variant_common,
+                        qsa_host_blocks=([row[i] for row in qsa_host_block_rows], block_size, stride),
+                    )
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
                 if for_cudagraph_capture:
@@ -1760,6 +1772,31 @@ def _reshape_kv_cache_v2(
                             raise ValueError("Indexer region must contain whole kernel pages")
                         num_view_blocks *= kernel_pages
                         storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
+                    if owner.role == QSA_COMPRESSED and kv_cache_spec.dtype == torch.uint8:
+                        if kv_cache_spec.num_kv_heads != 1 or kv_cache_spec.head_size != 132:
+                            raise ValueError("FP8 QSA indexer requires a single 128-channel key and FP32 scale")
+                        key_bytes = storage_block_size * 128
+                        scale_bytes = storage_block_size * 4
+                        base_offset = slot_offset + region.offset
+                        kv_caches[layer_name] = (
+                            make_slab_view(
+                                raw_slab,
+                                dtype=torch.float8_e4m3fn,
+                                num_blocks=num_view_blocks,
+                                item_shape=(storage_block_size, 1, 128),
+                                storage_offset=base_offset,
+                                block_stride=key_bytes,
+                            ),
+                            make_slab_view(
+                                raw_slab,
+                                dtype=torch.float32,
+                                num_blocks=num_view_blocks,
+                                item_shape=(storage_block_size, 1, 1),
+                                storage_offset=base_offset + num_view_blocks * key_bytes,
+                                block_stride=scale_bytes,
+                            ),
+                        )
+                        continue
                     kv_caches[layer_name] = make_slab_view(
                         raw_slab,
                         dtype=kv_cache_spec.dtype,

@@ -46,12 +46,15 @@ class AscendBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        sliding_window_reach: list[int] | None = None,
     ):
         # vLLM #57169 keeps public block tables at KV-cache-manager
         # granularity. Kernel-specific expansion is handled by AttentionGroup.
-        super_kwargs: dict[str, list[bool]] = {}
+        super_kwargs: dict[str, list[bool] | list[int]] = {}
         if dcp_sharded is not None:
             super_kwargs["dcp_sharded"] = dcp_sharded
+        if sliding_window_reach is not None:
+            super_kwargs["sliding_window_reach"] = sliding_window_reach
         super().__init__(
             block_sizes,
             max_num_reqs,
@@ -64,6 +67,7 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             **super_kwargs,
         )
+        self.host_block_rows: dict[int, tuple[list[int], ...]] | None = None
         self._triton_block_size = 1024
         if block_sizes:
             min_block_size = min(block_sizes)
@@ -88,7 +92,18 @@ class AscendBlockTables(BlockTables):
     ) -> None:
         # Keep public block IDs at KV-cache-manager granularity. The
         # AttentionGroup owns the kernel-granularity mapping.
-        return super().append_block_ids(req_index, new_block_ids, overwrite)
+        super().append_block_ids(req_index, new_block_ids, overwrite)
+        if self.host_block_rows is None:
+            return
+        if self.redirect_writes_to_null_block:
+            self.host_block_rows.pop(req_index, None)
+            return
+        previous = self.host_block_rows.get(req_index)
+        if overwrite:
+            self.host_block_rows[req_index] = tuple(list(ids) for ids in new_block_ids)
+        elif previous is not None:
+            for row, added in zip(previous, new_block_ids):
+                row.extend(added)
 
     def compute_slot_mappings(
         self,

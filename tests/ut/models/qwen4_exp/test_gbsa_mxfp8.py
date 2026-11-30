@@ -96,7 +96,7 @@ def test_prefill_union_uses_only_connector_cache_pages(monkeypatch):
         use_prefill_union=True,
     )
     groups[0].kv_cache_spec = QSAMXFP8Spec(**args)
-    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.uint8, head_size=36)
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.uint8, head_size=132)
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
         groups,
@@ -108,7 +108,11 @@ def test_prefill_union_uses_only_connector_cache_pages(monkeypatch):
         assert len(caches[name]) == 4
         assert not hasattr(modules[name], "producer_kv")
     for name in groups[2].layer_names:
-        assert caches[name].dtype == torch.uint8
+        keys, scales = caches[name]
+        assert keys.dtype == torch.float8_e4m3fn and scales.dtype == torch.float32
+        assert keys.shape[:-1] == scales.shape[:-1]
+        assert keys.is_contiguous() and scales.is_contiguous()
+        assert scales.data_ptr() == keys.data_ptr() + keys.numel()
         assert not hasattr(modules[name], "producer_keys")
     assert {region.name for region in layout.regions}.isdisjoint({"producer_index", "producer_kv"})
 

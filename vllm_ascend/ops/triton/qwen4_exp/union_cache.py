@@ -136,11 +136,14 @@ def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests,
         )
     pages = torch.nonzero(used).flatten()
     page_map = torch.where(used.bool(), used.cumsum(0, dtype=torch.int32) - 1, -1)
+    return pages, compact_current_destinations(num_pages, slots, page_map), page_map
+
+
+def compact_current_destinations(num_pages, slots, page_map):
     slot = slots.reshape(-1).long()
     valid_slot = (slot >= 0) & (slot < num_pages * 128)
     page = page_map[(slot // 128).clamp(0, num_pages - 1)].long()
-    dest = torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), -1)
-    return pages, dest, page_map
+    return torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), -1)
 
 
 def materialize_prepared_pages(cache, current_kv, pages, destinations):

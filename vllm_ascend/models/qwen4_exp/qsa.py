@@ -67,6 +67,7 @@ from .lightning_indexer import (
 )
 from .topk_buffer import share_topk_buffer
 from .union_layout import fits_dense_page_budget, prepare_union_layout
+from .union_page_map import collect_union_pages
 
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
@@ -422,7 +423,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 device=raw_key_cache.device
             )
         compressed_cache = self.compressed_key_cache.kv_cache
-        if compressed_cache.dtype != torch.uint8 and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
+        quantized = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
+        if not quantized and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(token_k)  # noqa: SLF001
             qsa_compress_groups_with_ratio(
                 token_k[:num_tokens],
@@ -459,7 +461,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 pooled,
                 first_positions,
             )
-            if compressed_cache.dtype == torch.uint8:
+            if quantized:
                 keys, scales = indexer_cache_views(compressed_cache)
                 key_rows, scale_rows = quantize_indexer_rows(normalized)
                 _store_qsa_cache_rows(keys, compressed_metadata.slot_mapping, key_rows)
@@ -491,7 +493,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.compress_ratio,
             out,
         )
-        if keys.dtype == torch.uint8:
+        if isinstance(keys, tuple) or keys.dtype == torch.uint8:
             logger.info_once("QSA QuantLightningIndexerV2 executed: FP8 E4M3, per-token FP32 scale, mode 1.")
         return selected
 
@@ -613,6 +615,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     table,
                     request_plan,
                     getattr(attn_metadata, "qsa_dense_page_layouts", None),
+                    getattr(attn_metadata, "qsa_host_pages", None),
                 )
                 table, request_plan = layout.block_table, layout.request_plan
                 key_cache, value_cache = materialize_prepared_pages(
@@ -642,6 +645,11 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 v_scale=kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
             )
         cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
+        # A draft step can reuse earlier top-k indices while its positions advance.
+        # Preserve the saved residual visibility with the per-row kernel output.
+        reuse_selection = getattr(layer.indexer, "skip_topk", False)
+        if reuse_selection:
+            cu_q = None
         result = qsa_gbsa_attention(
             query,
             key_cache,
@@ -654,7 +662,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             output[:num_tokens],
             query_start_loc=cu_q,
             max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
-            prepared_metadata=getattr(
+            prepared_metadata=None if reuse_selection else getattr(
                 attn_metadata, "qsa_mxfp8_gbsa_metadata" if scales else "qsa_gbsa_metadata", None
             ),
             **scales,
@@ -813,9 +821,19 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 and fits_dense_page_budget(n, metadata.num_actual_tokens, int(lengths_bound[:n].sum()))
             ):
                 metadata.qsa_dense_page_layouts = {}
+                host = getattr(common_attn_metadata, "qsa_host_blocks", None)
+                if host is not None and not full_graph_mode:
+                    blocks, manager_size, stride = host
+                    try:
+                        pages = collect_union_pages(blocks, lengths_bound[:n].tolist(), manager_size, stride)
+                    except ValueError:
+                        pass  # Bounds can exceed allocated pages for a padded step.
+                    else:
+                        if pages.size:
+                            metadata.qsa_host_pages = (int(pages[-1]), torch.from_numpy(pages))
         # A packed query segment is the causal suffix of its request. Graph
         # padding and PCP sharding can break that relationship.
-        elif not full_graph_mode and pcp_context is None and common_attn_metadata.graph_pad_size < 0:
+        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
             n = common_attn_metadata.num_reqs
             starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
             if (
