@@ -104,7 +104,9 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_RAW,
     QSAMXFP8Spec,
     build_qwen4_kv_cache_layout,
+    make_qsa_indexer_views,
     make_qsa_kernel_page_cache,
+    make_qsa_mxfp_views,
     make_slab_view,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
@@ -376,7 +378,7 @@ def build_attn_metadata(
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
     req_topk_buffer_slots: torch.Tensor | None = None,
-    qsa_host_block_rows: list[tuple[list[int], ...]] | None = None,
+    host_block_rows: list[dict[int, list[int]]] | None = None,
     req_topk_buffer_active: torch.Tensor | None = None,
     req_topk_buffer_stable_prefixes: torch.Tensor | None = None,
     copy_sfa_draft_index: int | None = None,
@@ -612,16 +614,13 @@ def build_attn_metadata(
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
             for variant_names, variant_common in metadata_variants:
-                if (
-                    qsa_host_block_rows is not None
-                    and isinstance(attn_group.kv_cache_spec, QSAMXFP8Spec)
-                    and attn_group.kernel_block_size == 128
-                ):
+                wants_rows = getattr(attn_group.kv_cache_spec, "needs_host_block_rows", None) if host_block_rows else None
+                if wants_rows is not None and wants_rows(attn_group.kernel_block_size) and i in host_block_rows[0]:
                     block_size = attn_group.kv_cache_spec.block_size
-                    stride = attn_group.kernel_block_stride or block_size // 128
+                    stride = attn_group.kernel_block_stride or block_size // attn_group.kernel_block_size
                     variant_common = replace(
                         variant_common,
-                        qsa_host_blocks=([row[i] for row in qsa_host_block_rows], block_size, stride),
+                        host_block_geometry=([row[i] for row in host_block_rows], block_size, stride),
                     )
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
@@ -1693,39 +1692,10 @@ def _reshape_kv_cache_v2(
                 if owner.role == QSA_MAIN:
                     assert isinstance(kv_cache_spec, FullAttentionSpec)
                     if isinstance(kv_cache_spec, QSAMXFP8Spec):
-                        pages = kv_cache_config.num_blocks * kv_cache_spec.block_size // kernel_block_size
-                        kv_caches[layer_name] = tuple(
-                            make_slab_view(
-                                raw_slab,
-                                dtype=kv_cache_spec.dtype,
-                                num_blocks=pages,
-                                item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width),
-                                storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
-                            )
-                            for name, width in (
-                                ("qsa_key", kv_cache_spec.head_size),
-                                ("qsa_value", kv_cache_spec.head_size_v),
-                            )
+                        kv_caches[layer_name] = make_qsa_mxfp_views(
+                            raw_slab, kv_cache_spec, qwen4_cache_layout, slot_offset,
+                            kv_cache_config.num_blocks, kernel_block_size,
                         )
-                        scale_views = []
-                        for name, shape in (
-                            (
-                                "qsa_k_scale",
-                                (kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size // 32),
-                            ),
-                            ("qsa_v_scale", (2, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size * 2)),
-                        ):
-                            scale_region = qwen4_cache_layout.region(name)
-                            scale_views.append(
-                                make_slab_view(
-                                    raw_slab,
-                                    dtype=torch.uint8,
-                                    num_blocks=pages,
-                                    item_shape=shape,
-                                    storage_offset=slot_offset + scale_region.offset,
-                                )
-                            )
-                        kv_caches[layer_name] = (*kv_caches[layer_name], *scale_views)
                     else:
                         region = qwen4_cache_layout.region("r0")
                         kv_caches[layer_name] = make_qsa_kernel_page_cache(
@@ -1773,28 +1743,8 @@ def _reshape_kv_cache_v2(
                         num_view_blocks *= kernel_pages
                         storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
                     if owner.role == QSA_COMPRESSED and kv_cache_spec.dtype == torch.uint8:
-                        if kv_cache_spec.num_kv_heads != 1 or kv_cache_spec.head_size != 132:
-                            raise ValueError("FP8 QSA indexer requires a single 128-channel key and FP32 scale")
-                        key_bytes = storage_block_size * 128
-                        scale_bytes = storage_block_size * 4
-                        base_offset = slot_offset + region.offset
-                        kv_caches[layer_name] = (
-                            make_slab_view(
-                                raw_slab,
-                                dtype=torch.float8_e4m3fn,
-                                num_blocks=num_view_blocks,
-                                item_shape=(storage_block_size, 1, 128),
-                                storage_offset=base_offset,
-                                block_stride=key_bytes,
-                            ),
-                            make_slab_view(
-                                raw_slab,
-                                dtype=torch.float32,
-                                num_blocks=num_view_blocks,
-                                item_shape=(storage_block_size, 1, 1),
-                                storage_offset=base_offset + num_view_blocks * key_bytes,
-                                block_stride=scale_bytes,
-                            ),
+                        kv_caches[layer_name] = make_qsa_indexer_views(
+                            raw_slab, kv_cache_spec, num_view_blocks, storage_block_size, slot_offset + region.offset
                         )
                         continue
                     kv_caches[layer_name] = make_slab_view(

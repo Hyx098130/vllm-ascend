@@ -50,6 +50,9 @@ class QSAMXFP8Spec(FullAttentionSpec):
 
     use_prefill_union: bool = False
 
+    def needs_host_block_rows(self, kernel_block_size: int) -> bool:
+        return self.use_prefill_union and kernel_block_size == 128
+
 
 @dataclass(frozen=True)
 class CacheOwner:
@@ -777,4 +780,65 @@ def get_qwen4_exp_kv_cache_config(
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
+    )
+
+
+def make_qsa_mxfp_views(raw_slab, kv_cache_spec, qwen4_cache_layout, slot_offset, num_blocks, kernel_block_size):
+    pages = num_blocks * kv_cache_spec.block_size // kernel_block_size
+    payload = tuple(
+        make_slab_view(
+            raw_slab,
+            dtype=kv_cache_spec.dtype,
+            num_blocks=pages,
+            item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width),
+            storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
+        )
+        for name, width in (
+            ("qsa_key", kv_cache_spec.head_size),
+            ("qsa_value", kv_cache_spec.head_size_v),
+        )
+    )
+    scale_views = []
+    for name, shape in (
+        (
+            "qsa_k_scale",
+            (kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size // 32),
+        ),
+        ("qsa_v_scale", (2, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size * 2)),
+    ):
+        scale_region = qwen4_cache_layout.region(name)
+        scale_views.append(
+            make_slab_view(
+                raw_slab,
+                dtype=torch.uint8,
+                num_blocks=pages,
+                item_shape=shape,
+                storage_offset=slot_offset + scale_region.offset,
+            )
+        )
+    return (*payload, *scale_views)
+
+
+def make_qsa_indexer_views(raw_slab, kv_cache_spec, num_view_blocks, storage_block_size, base_offset):
+    if kv_cache_spec.num_kv_heads != 1 or kv_cache_spec.head_size != 132:
+        raise ValueError("FP8 QSA indexer requires a single 128-channel key and FP32 scale")
+    key_bytes = storage_block_size * 128
+    scale_bytes = storage_block_size * 4
+    return (
+        make_slab_view(
+            raw_slab,
+            dtype=torch.float8_e4m3fn,
+            num_blocks=num_view_blocks,
+            item_shape=(storage_block_size, 1, 128),
+            storage_offset=base_offset,
+            block_stride=key_bytes,
+        ),
+        make_slab_view(
+            raw_slab,
+            dtype=torch.float32,
+            num_blocks=num_view_blocks,
+            item_shape=(storage_block_size, 1, 1),
+            storage_offset=base_offset + num_view_blocks * key_bytes,
+            block_stride=scale_bytes,
+        ),
     )

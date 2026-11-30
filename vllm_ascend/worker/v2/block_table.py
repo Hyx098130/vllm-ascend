@@ -67,7 +67,8 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             **super_kwargs,
         )
-        self.host_block_rows: dict[int, tuple[list[int], ...]] | None = None
+        self.host_block_groups: tuple[int, ...] = ()
+        self.host_block_rows: dict[int, dict[int, list[int]]] | None = None
         self._triton_block_size = 1024
         if block_sizes:
             min_block_size = min(block_sizes)
@@ -100,10 +101,10 @@ class AscendBlockTables(BlockTables):
             return
         previous = self.host_block_rows.get(req_index)
         if overwrite:
-            self.host_block_rows[req_index] = tuple(list(ids) for ids in new_block_ids)
+            self.host_block_rows[req_index] = {i: list(new_block_ids[i]) for i in self.host_block_groups}
         elif previous is not None:
-            for row, added in zip(previous, new_block_ids):
-                row.extend(added)
+            for i, row in previous.items():
+                row.extend(new_block_ids[i])
 
     def compute_slot_mappings(
         self,

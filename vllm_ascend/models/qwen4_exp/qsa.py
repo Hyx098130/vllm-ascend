@@ -821,7 +821,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 and fits_dense_page_budget(n, metadata.num_actual_tokens, int(lengths_bound[:n].sum()))
             ):
                 metadata.qsa_dense_page_layouts = {}
-                host = getattr(common_attn_metadata, "qsa_host_blocks", None)
+                host = getattr(common_attn_metadata, "host_block_geometry", None)
                 if host is not None and not full_graph_mode:
                     blocks, manager_size, stride = host
                     try:
