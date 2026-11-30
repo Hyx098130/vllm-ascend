@@ -474,13 +474,13 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     adapter_cls, calls = _load_adapter(monkeypatch)
     target = AscendQwen4ExpQSAAttention()
     mtp = AscendQwen4ExpQSAAttention()
-    mtp.layer_name = "mtp.layers.48.self_attn"
+    mtp.layer_name = "model.mtp.layers.48.self_attn"
     mtp.rotary_emb = _RotaryDelegate()
     mtp.indexer.raw_key_cache = SimpleNamespace(prefix="mtp_raw")
     mtp.indexer.compressed_key_cache = SimpleNamespace(prefix="mtp_compressed")
     adapter = adapter_cls(_Model(target))
-    adapter.register_model(_Model(mtp))
-    adapter.register_model(_Model(mtp))
+    adapter.register_model(_Model(mtp), is_draft=True)
+    adapter.register_model(_Model(mtp), is_draft=True)
     assert isinstance(mtp.rotary_emb, _RotaryDelegate)
 
     # AscendInputBuffers allocates max_num_reqs + 2 entries for query_start_loc.

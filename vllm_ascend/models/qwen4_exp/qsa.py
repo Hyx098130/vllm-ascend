@@ -67,7 +67,7 @@ from .lightning_indexer import (
 )
 from .topk_buffer import share_topk_buffer
 from .union_layout import fits_dense_page_budget, prepare_union_layout
-from .union_page_map import collect_union_pages
+from .union_page_map import IncompleteUnionPageTable, collect_union_pages
 
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
@@ -699,6 +699,18 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
+    # A replacement table invalidates the Union plan and its physical page IDs.
+    supports_update_block_table = False
+
+    def uses_prefill_union(self) -> bool:
+        if not isinstance(self.kv_cache_spec, QSAMXFP8Spec):
+            return False
+        transfer = self.vllm_config.kv_transfer_config
+        return transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer
+
+    def needs_host_block_rows(self, kernel_block_size: int) -> bool:
+        return kernel_block_size == 128 and self.uses_prefill_union()
+
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
@@ -798,7 +810,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
         if any(phases.tolist()) and (
-            not isinstance(self.kv_cache_spec, QSAMXFP8Spec) or self.kv_cache_spec.use_prefill_union
+            not isinstance(self.kv_cache_spec, QSAMXFP8Spec) or self.uses_prefill_union()
         ):
             metadata.qsa_request_plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
@@ -826,7 +838,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     blocks, manager_size, stride = host
                     try:
                         pages = collect_union_pages(blocks, lengths_bound[:n].tolist(), manager_size, stride)
-                    except ValueError:
+                    except IncompleteUnionPageTable:
                         pass  # Bounds can exceed allocated pages for a padded step.
                     else:
                         if pages.size:
@@ -1042,8 +1054,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             construction_config.parallel_config = copy(vllm_config.parallel_config)
             construction_config.parallel_config.prefill_context_parallel_size = 1
         if use_mxfp8:
-            if int(config.head_dim) not in (192, 256):
-                raise ValueError("QSA MXFP8 GBSA supports only D192/D256")
             # Upstream constructs projections and BF16 indexer state. Only the main
             # Ascend QSA cache changes representation; do not mutate global config.
             construction_config.cache_config = copy(vllm_config.cache_config)
@@ -1056,6 +1066,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             reduce_results=reduce_results,
             prefix=prefix,
         )
+        self.is_mtp_qsa = "mtp" in prefix.split(".")
+        if use_mxfp8 and self.head_dim not in (192, 256):
+            raise ValueError("QSA MXFP8 GBSA supports only D192/D256")
         if not use_pcp:
             share_topk_buffer(self)
         if use_mxfp8:
@@ -1079,7 +1092,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.attn = torch.nn.Module()
             # MTP checkpoints may omit calibration. E8M0 byte 127 means scale 1.
             # Keep the missing-weight sentinel for calibrated target layers.
-            self.is_mtp_qsa = "mtp" in prefix.split(".")
             initial_scale = 127 if self.is_mtp_qsa else 255
             scale = torch.nn.Parameter(
                 torch.full((self.num_kv_heads * self.head_dim,), initial_scale, dtype=torch.uint8), requires_grad=False
@@ -1104,10 +1116,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def get_kv_cache_spec(self, vllm_config):
         if self.kv_cache_dtype != "mxfp8":
             return super().get_kv_cache_spec(vllm_config)
-        transfer = getattr(vllm_config, "kv_transfer_config", None)
-        producer = transfer is not None and transfer.kv_role == "kv_producer"
         spec = QSAMXFP8Spec(
-            use_prefill_union=producer,
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -1159,7 +1168,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # draft-model state parity.
         # ForwardContext has no draft-model flag. The layer name is fixed when
         # the target or MTP model is built and remains stable during graph replay.
-        if self.layer_name.startswith("mtp."):
+        if self.is_mtp_qsa:
             return super()._project_qkv_gate(qkv, positions)
         if not self._main_fused_norm_rope_eligible(qkv, positions):
             # Graph warmup and high-TP execution can use padded or locally

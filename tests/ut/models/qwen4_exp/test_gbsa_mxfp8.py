@@ -93,7 +93,6 @@ def test_prefill_union_uses_only_connector_cache_pages(monkeypatch):
         head_size_v=256,
         num_head_slots=2,
         state_content_bytes=264,
-        use_prefill_union=True,
     )
     groups[0].kv_cache_spec = QSAMXFP8Spec(**args)
     groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.uint8, head_size=132)
@@ -149,7 +148,8 @@ def test_missing_static_v_scale_is_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize("dim", [192, 256])
-def test_gbsa_reassigned_page_restores_channel_scales(dim):
+@pytest.mark.parametrize("sleep_mode", [True, False])
+def test_gbsa_reassigned_page_restores_channel_scales(dim, sleep_mode):
     from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
@@ -163,9 +163,13 @@ def test_gbsa_reassigned_page_restores_channel_scales(dim):
     owner.bind_kv_cache((None, None, None, cache))
     runner = SimpleNamespace(
         kv_cache_config=SimpleNamespace(num_blocks=3),
+        model_config=SimpleNamespace(enable_sleep_mode=sleep_mode),
         compilation_config=SimpleNamespace(static_forward_context={"gbsa": owner}),
     )
     NPUModelRunner._fill_c8_mxfp_v_scale_caches(cast(Any, runner))
+    if not sleep_mode:
+        assert runner._c8_mxfp_v_scale_caches == []
+        return
     expected = cache.clone()
     cache.zero_()
     expected[:2].zero_()
@@ -366,3 +370,24 @@ def test_mixed_mxfp8_skip_layer_descriptors_zeroer_and_reuse_guard(monkeypatch):
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer"):
         runner._init_kv_zero_meta()
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
+
+@pytest.mark.parametrize(
+    ("role", "child", "enabled"),
+    [("kv_producer", None, True), ("kv_consumer", None, False), ("kv_both", None, False),
+     ("kv_both", "kv_producer", True), ("kv_producer", "kv_consumer", False)],
+)
+def test_prefill_union_follows_effective_role_after_spec_merge(role, child, enabled):
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector" if child else "MooncakeConnector",
+        kv_role=role,
+        kv_connector_extra_config={"connectors": [{"kv_role": child}]} if child else {},
+    )
+    spec = QSAMXFP8Spec(block_size=3072, num_kv_heads=1, head_size=256, dtype=torch.float8_e4m3fn)
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = QSAMXFP8Spec.merge([spec, spec])
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+    assert builder.uses_prefill_union() is enabled
+    assert builder.needs_host_block_rows(128) is enabled
+    assert not builder.supports_update_block_table

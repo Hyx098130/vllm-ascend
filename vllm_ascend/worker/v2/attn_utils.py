@@ -614,7 +614,7 @@ def build_attn_metadata(
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
             for variant_names, variant_common in metadata_variants:
-                wants_rows = getattr(attn_group.kv_cache_spec, "needs_host_block_rows", None) if host_block_rows else None
+                wants_rows = getattr(attn_metadata_builder, "needs_host_block_rows", None) if host_block_rows else None
                 if wants_rows is not None and wants_rows(attn_group.kernel_block_size) and i in host_block_rows[0]:
                     block_size = attn_group.kv_cache_spec.block_size
                     stride = attn_group.kernel_block_stride or block_size // attn_group.kernel_block_size

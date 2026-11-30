@@ -117,7 +117,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         draft_model = getattr(getattr(runner, "speculator", None), "model", None)
         if isinstance(draft_model, nn.Module):
-            self.qsa_prepared_input_adapter.register_model(draft_model)
+            self.qsa_prepared_input_adapter.register_model(draft_model, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

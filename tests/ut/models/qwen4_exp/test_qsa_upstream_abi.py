@@ -110,6 +110,7 @@ def test_main_falls_back_when_fused_projection_abi_is_not_satisfied(monkeypatch)
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.is_mtp_qsa = False
     layer._main_fused_norm_rope_eligible = Mock(return_value=False)
     qkv = torch.empty((2, 8))
     positions = torch.arange(2)
@@ -192,6 +193,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.is_mtp_qsa = False
     layer.num_heads = 2
     layer.num_kv_heads = 1
     layer.head_dim = 4
@@ -457,7 +459,7 @@ def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
     draft_model = torch.nn.Module()
     runner = SimpleNamespace(speculator=SimpleNamespace(model=draft_model), ascend_config=None)
     state.initialize_spec_cpu_length_sync(runner)
-    adapter.register_model.assert_called_once_with(draft_model)
+    adapter.register_model.assert_called_once_with(draft_model, is_draft=True)
 
 
 @pytest.mark.parametrize("full_graph", [True, False])
@@ -765,6 +767,7 @@ def test_main_qkv_projection_falls_back_when_fused_abi_is_ineligible(
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.is_mtp_qsa = False
     monkeypatch.setattr(
         layer,
         "_main_fused_norm_rope_eligible",

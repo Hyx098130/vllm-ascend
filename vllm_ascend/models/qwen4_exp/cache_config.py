@@ -48,10 +48,6 @@ HIDDEN: Final = "hidden"
 class QSAMXFP8Spec(FullAttentionSpec):
     """QSA FP8 payload with separately budgeted contiguous E8M0 scales."""
 
-    use_prefill_union: bool = False
-
-    def needs_host_block_rows(self, kernel_block_size: int) -> bool:
-        return self.use_prefill_union and kernel_block_size == 128
 
 
 @dataclass(frozen=True)

@@ -147,7 +147,7 @@ class Qwen4ExpPreparedInputAdapter:
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_model(model)
 
-    def register_model(self, model: torch.nn.Module) -> None:
+    def register_model(self, model: torch.nn.Module, *, is_draft: bool = False) -> None:
         """Include QSA attention layers from the target or MTP draft model."""
         known_ids = {id(layer) for layer in self._layers}
         added = tuple(
@@ -159,9 +159,10 @@ class Qwen4ExpPreparedInputAdapter:
             return
         self._layers = (*self._layers, *added)
         for layer in added:
+            layer.is_mtp_qsa = is_draft or getattr(layer, "is_mtp_qsa", False)
             rotary = layer.rotary_emb
             if (
-                not layer.layer_name.startswith("mtp.")
+                not layer.is_mtp_qsa
                 and isinstance(rotary, torch.nn.Module)
                 and not isinstance(rotary, _Qwen4ExpPreparedRotaryEmbedding)
             ):
@@ -184,7 +185,7 @@ class Qwen4ExpPreparedInputAdapter:
             raise ValueError("QSA positions must be one- or two-dimensional")
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
         for layer in self._layers:
-            if layer.layer_name.startswith("mtp."):
+            if layer.is_mtp_qsa:
                 continue
             cache = layer.rotary_emb.cos_sin_cache
             cache_key = (

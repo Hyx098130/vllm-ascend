@@ -151,3 +151,31 @@ def test_two_layers_share_dense_layout_with_independent_kv(head_dim):
             first_layout = layout
         else:
             assert layout is first_layout
+
+
+def test_host_union_pages_match_upstream_block_table():
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.models.qwen4_exp.union_page_map import collect_union_pages
+    from vllm_ascend.worker.v2.block_table import AscendBlockTables
+
+    device = torch.device("npu")
+    tables = AscendBlockTables([256], 2, 8, [2], device)
+    tables.host_block_groups = (0,)
+    tables.host_block_rows = {}
+    tables.append_block_ids(0, ([7],), True)
+    tables.append_block_ids(1, ([2],), True)
+    tables.apply_staged_writes()
+    tables.append_block_ids(0, ([4],), False)
+    tables.append_block_ids(1, ([5],), True)
+    tables.apply_staged_writes()
+    manager, = tables.gather_block_tables(torch.tensor([1, 0], device=device, dtype=torch.int32), 2)
+    group = SimpleNamespace(
+        kernel_block_size=128, kv_cache_spec=SimpleNamespace(block_size=256),
+        kernel_block_stride=4, kernel_block_offsets=torch.arange(2, device=device, dtype=torch.int32),
+        kernel_block_table=torch.empty((1, 2, 4), device=device, dtype=torch.int32),
+    )
+    mapped = AttentionGroup.map_to_kernel_block_table(group, manager)
+    for row, (slot, length) in enumerate(((1, 128), (0, 384))):
+        pages = collect_union_pages([tables.host_block_rows[slot][0]], [length], 256, 4)
+        assert pages.tolist() == sorted(mapped[row, :length // 128].tolist())

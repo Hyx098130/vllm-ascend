@@ -4,6 +4,10 @@
 import numpy as np
 
 
+class IncompleteUnionPageTable(ValueError):
+    """A scheduler length upper bound extends beyond the allocated manager blocks."""
+
+
 def collect_union_pages(
     manager_blocks: list[list[int]],
     seq_lens: list[int],
@@ -23,7 +27,7 @@ def collect_union_pages(
         needed = (length + page_size - 1) // page_size
         manager_count = (needed + pages_per_block - 1) // pages_per_block
         if len(blocks) < manager_count:
-            raise ValueError("Missing manager block for live Union page")
+            raise IncompleteUnionPageTable("Missing manager block for live Union page")
         ids = np.asarray(blocks[:manager_count], dtype=np.int64)
         expanded = (ids[:, None] * kernel_block_stride + offsets).ravel()[:needed]
         if length < 0 or np.any(ids < 0):

@@ -545,7 +545,7 @@ class NPUModelRunner(GPUModelRunner):
                 if any(
                     wants_rows(group.kernel_block_size)
                     for group in groups
-                    if (wants_rows := getattr(group.kv_cache_spec, "needs_host_block_rows", None)) is not None
+                    if (wants_rows := getattr(group.get_metadata_builder(0), "needs_host_block_rows", None)) is not None
                 )
             )
             if host_groups:
@@ -660,6 +660,10 @@ class NPUModelRunner(GPUModelRunner):
             scale, value_scale_cache, restore_pull_tail = entry
             if restore_pull_tail:
                 fill_mxfp_v_scale_cache(scale, value_scale_cache)
+            elif not self.model_config.enable_sleep_mode:
+                # Dedicated QSA scale storage survives ordinary block recycling.
+                # Sleep-enabled pools can be discarded and need lazy restoration.
+                continue
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
             self._c8_mxfp_v_scale_caches.append((scale, value_scale_cache, kernel_blocks_per_page))
