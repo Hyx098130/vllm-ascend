@@ -21,10 +21,10 @@ def _decode(packed):
 
 @pytest.mark.parametrize("dim", [192, 256])
 def test_c4_cache_and_union_history(dim):
-    # Each case covers all midpoints (ties to even), saturation, alternating
+    # Each case covers all midpoints (ties away from zero), saturation, alternating
     # channel scales, and a non-contiguous projection view.
     midpoint = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0])
-    codes = torch.tensor([0xA0, 0xC2, 0xE4, 0xF6], dtype=torch.uint8)
+    codes = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8)
     exponents = (torch.arange(dim) % 3 + 126).to(torch.uint8)
     scales = torch.exp2(exponents.float() - 127)
     values = (midpoint.repeat(dim // 8) * scales).bfloat16()
@@ -34,6 +34,10 @@ def test_c4_cache_and_union_history(dim):
 
     generator = torch.Generator().manual_seed(75)
     k = torch.randn(2, 128, 1, dim, dtype=torch.bfloat16, generator=generator)
+    # Check the higher FA3 exponent and exact midpoints at several scales.
+    powers = torch.exp2(torch.arange(-16, 17)).unsqueeze(1)
+    k[1, : len(powers), 0, :32] = 0
+    k[1, : len(powers), 0, :4] = powers * torch.tensor([1.875, 0.125, -0.625, 1.25])
     packed_k, ks = quantize_qsa_mxfp4(k.npu())
     ks_bytes = ks.view(torch.uint8).flatten(-2)
     packed_v = value.expand(2, 128, 1, -1).contiguous()
@@ -46,12 +50,12 @@ def test_c4_cache_and_union_history(dim):
         torch.tensor([1], device="npu"),
         torch.tensor([3], device="npu"),
     )
-    # Compute ModelSlim OCP group scales directly from the source. Even codes
-    # precede odd codes so argmin implements nearest-even on exact midpoints.
-    expected_exp = k.float().abs().unflatten(-1, (-1, 32)).amax(-1).log2().floor() - 2
+    amax = k.abs().unflatten(-1, (-1, 32)).amax(-1)
+    expected_exp = ((amax / 0.875 + 9.6e-7).log2().floor() - 2).float()
     torch.testing.assert_close(ks_bytes.cpu(), (expected_exp + 127).to(torch.uint8), rtol=0, atol=0)
     key_scales = expected_exp[1].exp2().repeat_interleave(32, dim=-1)
-    levels = torch.tensor([0.0, 1.0, 2.0, 4.0, 0.5, 1.5, 3.0, 6.0])
+    # Larger magnitudes come first for midpoint ties in argmin.
+    levels = torch.tensor([6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.0])
     normalized = k[1].float() / key_scales
     indices = (normalized.abs().unsqueeze(-1) - levels).abs().argmin(-1)
     quantized = levels[indices] * normalized.sign()

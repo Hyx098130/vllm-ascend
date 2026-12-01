@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed QSA indexer pages and the native 950 MXFP4 argument contract."""
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,19 +14,18 @@ selector = liv2.selector
 
 
 @pytest.fixture
-def native_quant(monkeypatch):
-    def quantize(rows, *, dst_type, scale_alg, round_mode):
-        assert rows.ndim == 2 and rows.shape[1] == 128 and rows.is_contiguous()
-        assert dst_type == torch_npu.float4_e2m1fn_x2
-        assert scale_alg == 0 and round_mode == "rint"
-        size = rows.shape[0]
-        keys = torch.arange(size * 64).to(torch.uint8).view(size, 64)
-        scales = torch.arange(size * 4).to(torch.uint8).view(size, 2, 2)
+def mxfp4_quant(selector, monkeypatch):
+    def quantize(rows):
+        assert rows.shape[-1] == 128
+        shape = rows.shape[:-1]
+        size = rows.numel() // 128
+        keys = torch.arange(size * 64).to(torch.uint8).view(*shape, 64)
+        scales = torch.arange(size * 4).to(torch.uint8).view(*shape, 2, 2).view(torch.float8_e8m0fnu)
         return keys, scales
 
-    torch_npu = SimpleNamespace(float4_e2m1fn_x2=object(), npu_dynamic_mx_quant=Mock(side_effect=quantize))
-    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
-    return torch_npu.npu_dynamic_mx_quant
+    quantizer = Mock(side_effect=quantize)
+    monkeypatch.setattr(selector[0], "quantize_qsa_mxfp4", quantizer)
+    return quantizer
 
 
 def _packet():
@@ -38,7 +36,7 @@ def _packet():
     return storage, packet
 
 
-def test_store_mxfp4_keys_and_group_scales(selector, native_quant, monkeypatch):
+def test_store_mxfp4_keys_and_group_scales(selector, mxfp4_quant, monkeypatch):
     module, _, packing, _ = selector
     storage, packet = _packet()
     slots = torch.tensor([1, 33, -1])
@@ -51,7 +49,7 @@ def test_store_mxfp4_keys_and_group_scales(selector, native_quant, monkeypatch):
 
     monkeypatch.setattr(packing, "qsa_store_cache_rows", store, raising=False)
     module.store_quantized_indexer_rows(packet, slots, torch.empty((3, 1, 128), dtype=torch.bfloat16))
-    native_quant.assert_called_once()
+    mxfp4_quant.assert_called_once()
     keys, scales = module.indexer_cache_views(packet)
     assert keys.shape == (3, 32, 1, 64) and keys.stride() == (32 * 96, 64, 64, 1)
     assert scales.shape == (3, 32, 1, 2, 2) and scales.stride() == (32 * 96, 4, 4, 2, 1)
@@ -77,7 +75,7 @@ def test_mxfp4_packet_requires_e8m0_pair_alignment(selector, offset, stride):
 
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("layout", ["packed", "planar"])
-def test_mxfp4_selector_and_matching_metadata(selector, native_quant, prepared, layout):
+def test_mxfp4_selector_and_matching_metadata(selector, mxfp4_quant, prepared, layout):
     module, bindings, _, _ = selector
     inputs = liv2._inputs()
     if layout == "packed":
@@ -95,7 +93,7 @@ def test_mxfp4_selector_and_matching_metadata(selector, native_quant, prepared, 
     if prepared:
         metadata.qsa_mxfp4_lightning_v2_metadata = torch.full((1024,), 5)
     assert module.qsa_select_paged_tokens_lightning_v2(**inputs) is inputs["out"]
-    native_quant.assert_called_once()
+    mxfp4_quant.assert_called_once()
     args, kwargs = bindings.quant_lightning_indexer_v2.call_args
     assert kwargs["quant_mode"] == 5
     assert args[0].shape == (6, 4, 64) and args[0].dtype == torch.uint8

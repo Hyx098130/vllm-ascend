@@ -67,7 +67,7 @@ def _cpu_kernels(filename, names, tl):
 def test_mxfp4_static_value_uses_each_local_head_scale(dim):
     tl = _Language()
     tl.uint8, tl.uint32, tl.abs = np.uint8, np.uint32, np.abs
-    kernels = _cpu_kernels("mxfp4.py", {"_e2m1_rne", "_pack_static_value"}, tl)
+    kernels = _cpu_kernels("mxfp4.py", {"_e2m1_round_away", "_pack_static_value"}, tl)
     midpoints = np.array([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0], np.float32)
     value = np.zeros((3, 4, dim * 2), np.float32)
     view = value[:, ::2, ::2]
@@ -77,7 +77,7 @@ def test_mxfp4_static_value_uses_each_local_head_scale(dim):
     ptrs = [_Pointer(x.ravel()) for x in (value, inv, packed)]
     for tl.row in range(6):
         kernels["_pack_static_value"](*ptrs, *(s // view.itemsize for s in view.strides), 2, dim, 128)
-    expected = np.tile(np.array([0xA0, 0xC2, 0xE4, 0xF6], np.uint8), (3, 2, dim // 8))
+    expected = np.tile(np.array([0xA1, 0xC3, 0xE5, 0xF7], np.uint8), (3, 2, dim // 8))
     np.testing.assert_array_equal(packed, expected)
 
 

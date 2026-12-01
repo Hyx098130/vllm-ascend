@@ -20,14 +20,16 @@ pytestmark = pytest.mark.skipif(
 
 @torch.inference_mode()
 def test_qsa_mxfp4_topk_reads_strided_pages_and_group_scales():
-    # The two single-token decode requests share history, but score different
-    # MX groups. Scale-aware Top1 must return a different logical key for each.
-    keys = torch.full((64, 1, 128), 0.25, dtype=torch.bfloat16)
-    keys[7, :, :64] = 4
-    keys[40, :, 64:] = 8
+    # The larger amax selects the next FA3 scale and produces two exact
+    # FP4 midpoints. OCP with nearest-even gives the opposite Top1 results.
+    keys = torch.zeros(64, 1, 128, dtype=torch.bfloat16)
+    keys[7, 0, :3] = torch.tensor([1.25, 0.125, 1.875])
+    keys[40, 0, :2] = torch.tensor([1.0, 0.375])
+    keys[40, 0, 64:67] = torch.tensor([1.25, 0.125, 1.875])
+    keys[7, 0, 64:66] = torch.tensor([1.0, 0.375])
     query = torch.zeros(2, 4, 128, dtype=torch.bfloat16)
-    query[0, :, :64] = 1
-    query[1, :, 64:] = 1
+    query[0, :, :2] = 1
+    query[1, :, 64:66] = 1
     packet = torch.zeros(4, 32, 1, 68, dtype=torch.uint8, device="npu")[::2]
     slots = torch.cat((torch.arange(32, 64), torch.arange(32))).npu()
     store_quantized_indexer_rows(packet, slots, keys.npu())

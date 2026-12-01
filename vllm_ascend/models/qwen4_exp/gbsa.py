@@ -10,21 +10,11 @@ from vllm_ascend.ops.gbsa import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_explicit_residual import prepare_qsa_gbsa_inputs as prepare_explicit
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4_value
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, quantize_qsa_mxfp4_value
 
 GBSA_COMPRESS_RATIO = 4
 GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
 GBSA_PAGE_SIZE = 128
-
-
-def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Match ModelSlim's dynamic OCP scale for Q/K. GBSA quantizes P internally."""
-    import torch_npu
-
-    packed, scales = torch_npu.npu_dynamic_mx_quant(
-        x.contiguous(), dst_type=torch_npu.float4_e2m1fn_x2, scale_alg=0, round_mode="rint"
-    )
-    return packed.view(torch.uint8), scales.view(torch.float8_e8m0fnu)
 
 
 def qsa_gbsa_attention(

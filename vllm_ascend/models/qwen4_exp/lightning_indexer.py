@@ -19,6 +19,7 @@ from vllm_ascend.models.qwen4_exp.qsa_quantization import (
     indexer_quant_mode,
 )
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 _MXFP4_KEY_BYTES = _HEAD_DIM // 2
@@ -36,18 +37,7 @@ def quantize_indexer_rows(rows: torch.Tensor, quant_mode: int = 1) -> tuple[torc
     if quant_mode == 5:
         if rows.shape[-1] != _HEAD_DIM:
             raise ValueError("QSA MXFP4 LightningIndexer requires D128")
-        import torch_npu
-
-        keys, scales = torch_npu.npu_dynamic_mx_quant(
-            rows.reshape(-1, _HEAD_DIM).contiguous(),
-            dst_type=torch_npu.float4_e2m1fn_x2,
-            scale_alg=0,
-            round_mode="rint",
-        )
-        return (
-            keys.view(torch.uint8).view(*rows.shape[:-1], _MXFP4_KEY_BYTES),
-            scales.view(torch.float8_e8m0fnu).view(*rows.shape[:-1], _MXFP4_SCALE_BYTES // 2, 2),
-        )
+        return quantize_qsa_mxfp4(rows)
     # E4M3 uses one FP32 dequantization scale per token and index head.
     if rows.device.type == "npu" and rows.dtype == torch.bfloat16 and rows.ndim == 3 and rows.shape[-1] == _HEAD_DIM:
         return quantize_qsa_indexer_rows(rows)

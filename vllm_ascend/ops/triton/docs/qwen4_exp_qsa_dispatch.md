@@ -42,10 +42,16 @@ GBSA decode uses logical head dimension 192 or 256 for metadata, attention scali
 Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
 The V scale is constant across tokens and repeated in each page's scale storage.
 
+`quantize_qsa_mxfp4` packs Q/K for GBSA and LightningIndexerV2 at head widths 128, 192, and 256.
+It computes one E8M0 exponent per 32 values using ModelSlim FA3's
+`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, including rounding intermediate results to the input dtype.
+It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
+The head width specializes the kernel, and the input row count sets the launch grid.
+
 `quantize_qsa_mxfp4_value` takes BF16 or FP16 values shaped `[T,H,D]` and one inverse scale per local head and
-channel. A Triton program reads one strided head row, rounds scaled values to the nearest even E2M1 level,
-and writes contiguous packed bytes to a new `[T,H,D/2]` tensor. Head count and head width specialize the kernel.
-The token count determines its launch grid.
+channel. A Triton program reads one strided head row and writes contiguous packed bytes to a new
+`[T,H,D/2]` tensor. Like the Q/K quantizer, it chooses the nearest E2M1 level and rounds midpoint ties
+away from zero. Head count and head width specialize the kernel. The token count determines its launch grid.
 
 Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` expands selected C4 history pages with
 their K group scales and V channel scales. Each local KV head reads its own scales. The scatter reads the
