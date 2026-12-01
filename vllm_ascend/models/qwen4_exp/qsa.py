@@ -647,7 +647,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
         # A draft step can reuse earlier top-k indices while its positions advance.
         # Preserve the saved residual visibility with the per-row kernel output.
-        reuse_selection = getattr(layer.indexer, "skip_topk", False)
+        reuse_selection = not scales and getattr(layer.indexer, "skip_topk", False)
         if reuse_selection:
             cu_q = None
         result = qsa_gbsa_attention(

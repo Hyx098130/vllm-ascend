@@ -408,6 +408,8 @@ class Qwen4ExpPreparedInputAdapter:
         ).to(torch.int32)
         counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
         counts = counts.clamp_max(max_groups)
+        if mx:
+            counts = visible.add(GBSA_COMPRESS_RATIO - 1).floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         # Metadata generation consumes the GBSA geometry and counts.  Selected
         # indices are produced later by LI and passed to the attention operator.
@@ -430,7 +432,7 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=1,
             quant_mode=GBSAQuantMode.MXFP8 if mx else 0,
             softmax_precision=0,
-            residual_block_mode=1,
+            residual_block_mode=0 if mx else 1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(

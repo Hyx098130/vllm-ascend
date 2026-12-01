@@ -148,8 +148,7 @@ def test_missing_static_v_scale_is_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize("dim", [192, 256])
-@pytest.mark.parametrize("sleep_mode", [True, False])
-def test_gbsa_reassigned_page_restores_channel_scales(dim, sleep_mode):
+def test_gbsa_reassigned_page_restores_channel_scales(dim):
     from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
@@ -163,13 +162,9 @@ def test_gbsa_reassigned_page_restores_channel_scales(dim, sleep_mode):
     owner.bind_kv_cache((None, None, None, cache))
     runner = SimpleNamespace(
         kv_cache_config=SimpleNamespace(num_blocks=3),
-        model_config=SimpleNamespace(enable_sleep_mode=sleep_mode),
         compilation_config=SimpleNamespace(static_forward_context={"gbsa": owner}),
     )
     NPUModelRunner._fill_c8_mxfp_v_scale_caches(cast(Any, runner))
-    if not sleep_mode:
-        assert runner._c8_mxfp_v_scale_caches == []
-        return
     expected = cache.clone()
     cache.zero_()
     expected[:2].zero_()
@@ -191,7 +186,7 @@ def test_mxfp8_operator_attributes(monkeypatch):
 
     monkeypatch.setattr(
         gbsa,
-        "prepare_qsa_gbsa_inputs",
+        "prepare_explicit",
         lambda *args: (
             torch.zeros(1, 1, 1, dtype=torch.int32),
             torch.ones(1, 1, dtype=torch.int32),
@@ -222,6 +217,7 @@ def test_mxfp8_operator_attributes(monkeypatch):
         v_scale=vs,
     )
     assert all(c["quant_mode"] == 6 and c["mask_mode"] == 1 for c in calls)
+    assert all(c["residual_block_mode"] == 0 for c in calls)
     assert calls[1]["attention_out_dtype"] == torch.bfloat16
     assert calls[1]["k_dequant_scale"] is ks
 
