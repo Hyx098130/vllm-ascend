@@ -35,6 +35,26 @@ The first `groups` entries in each compact row are group IDs; the final three en
 
 Only the first `sparse_count[head, row]` output indices may be consumed. Entries after that prefix are unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
 
+### Ascend 950 QSA MXFP4 pages
+
+The QSA cache stores two E2M1 values per byte, with the even channel in the low nibble.
+GBSA decode uses logical head dimension 192 or 256 for metadata, attention scaling and output.
+Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
+The V scale is constant across tokens and repeated in each page's scale storage.
+
+`quantize_qsa_mxfp4_value` takes BF16 or FP16 values shaped `[T,H,D]` and one inverse scale per local head and
+channel. A Triton program reads one strided head row, rounds scaled values to the nearest even E2M1 level,
+and writes contiguous packed bytes to a new `[T,H,D/2]` tensor. Head count and head width specialize the kernel.
+The token count determines its launch grid.
+
+Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` expands selected C4 history pages with
+their K group scales and V channel scales. Each local KV head reads its own scales. The scatter reads the
+token, head and channel strides of the original K and V projections independently.
+The CPU tests in `tests/ut/models/qwen4_exp/test_gbsa_mxfp4.py` run the packing, restoration and scatter
+kernel bodies against NumPy references for one and two local heads.
+The 950 tests in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa_mxfp4.py`
+cover packed bytes, selected-page restoration, current tokens and a CANN decode call at both head dimensions.
+
 ## Tiling, specialization, and graph constraints
 
 - `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
