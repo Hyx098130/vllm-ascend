@@ -373,6 +373,15 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
+        if mx and getattr(layer.indexer, "skip_topk", False):
+            # The saved LI-v2 selection determines the draft step's schedule.
+            # Populate persistent offsets before leaving the prepared path.
+            if graph_cu_q is not None and graph_offsets is not None:
+                if main.max_query_len == 1 and rows == requests:
+                    torch.arange(requests + 1, out=graph_cu_q)
+                else:
+                    graph_cu_q.copy_(graph_offsets)
+            return
         max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
         signature = (
             field,
@@ -408,8 +417,6 @@ class Qwen4ExpPreparedInputAdapter:
         ).to(torch.int32)
         counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
         counts = counts.clamp_max(max_groups)
-        if mx:
-            counts = visible.add(GBSA_COMPRESS_RATIO - 1).floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         # Metadata generation consumes the GBSA geometry and counts.  Selected
         # indices are produced later by LI and passed to the attention operator.
@@ -423,7 +430,11 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = visible
         else:
             kv_lengths = raw.seq_lens
+        # FULL graph slots can reserve more queries than a padded request has KV.
+        # Keep storage offsets for indexing and pass the usable causal span separately.
+        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if mx and request_layout else None
         common = dict(
+            seqused_q=used_q,
             cu_seqlens_q=cu_q,
             seqused_kv=kv_lengths,
             layout_q="TND",
@@ -432,7 +443,7 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=1,
             quant_mode=GBSAQuantMode.MXFP8 if mx else 0,
             softmax_precision=0,
-            residual_block_mode=0 if mx else 1,
+            residual_block_mode=1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(

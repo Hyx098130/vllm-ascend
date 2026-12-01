@@ -8,7 +8,6 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_explicit_residual import prepare_qsa_gbsa_inputs as prepare_explicit
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 
 GBSA_COMPRESS_RATIO = 4
@@ -30,6 +29,7 @@ def qsa_gbsa_attention(
     *,
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
+    saved_row_lengths: bool = False,
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -102,18 +102,22 @@ def qsa_gbsa_attention(
     if (
         prepared_metadata is None
         and query_start_loc is not None
+        and not saved_row_lengths
         and max_query_len == 1
         and query.shape[0] == block_table.shape[0]
     ):
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
-    # Keep the calibrated C8 path on the explicit residual contract.
-    prepare_inputs = prepare_explicit if is_mxfp8 else prepare_qsa_gbsa_inputs
-    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_inputs(
-        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc
+    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc,
+        **({"saved_row_lengths": True} if saved_row_lengths else {}),
     )
+    # FULL graph slots can reserve more queries than a padded request has KV.
+    # Keep storage offsets for indexing and pass the usable causal span separately.
+    used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_mxfp8 and query_start_loc is not None else None
     common = dict(
+        seqused_q=used_q,
         cu_seqlens_q=cu_q,
         seqused_kv=kv_lengths,
         layout_q="TND",
@@ -122,7 +126,7 @@ def qsa_gbsa_attention(
         mask_mode=1,
         quant_mode=GBSAQuantMode.MXFP8 if is_mxfp8 else GBSAQuantMode.NO_QUANT,
         softmax_precision=0,
-        residual_block_mode=0 if is_mxfp8 else 1,
+        residual_block_mode=1,
         is_consistent_topk=False,
     )
     metadata = prepared_metadata

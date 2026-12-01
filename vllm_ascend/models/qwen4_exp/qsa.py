@@ -647,8 +647,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
         # A draft step can reuse earlier top-k indices while its positions advance.
         # Preserve the saved residual visibility with the per-row kernel output.
-        reuse_selection = not scales and getattr(layer.indexer, "skip_topk", False)
-        if reuse_selection:
+        reuse_selection = getattr(layer.indexer, "skip_topk", False)
+        saved_row_lengths = bool(scales) and reuse_selection and (
+            attn_metadata.max_query_len == 1 and query.shape[0] == attn_metadata.block_table.shape[0]
+        )
+        if saved_row_lengths:
+            cu_q = torch.arange(query.shape[0] + 1, device=query.device, dtype=torch.int64)
+        elif reuse_selection:
             cu_q = None
         result = qsa_gbsa_attention(
             query,
@@ -661,6 +666,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             output[:num_tokens],
             query_start_loc=cu_q,
+            saved_row_lengths=saved_row_lengths,
             max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
             prepared_metadata=None if reuse_selection else getattr(
                 attn_metadata, "qsa_mxfp8_gbsa_metadata" if scales else "qsa_gbsa_metadata", None

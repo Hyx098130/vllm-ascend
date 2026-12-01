@@ -186,7 +186,7 @@ def test_mxfp8_operator_attributes(monkeypatch):
 
     monkeypatch.setattr(
         gbsa,
-        "prepare_explicit",
+        "prepare_qsa_gbsa_inputs",
         lambda *args: (
             torch.zeros(1, 1, 1, dtype=torch.int32),
             torch.ones(1, 1, dtype=torch.int32),
@@ -217,7 +217,7 @@ def test_mxfp8_operator_attributes(monkeypatch):
         v_scale=vs,
     )
     assert all(c["quant_mode"] == 6 and c["mask_mode"] == 1 for c in calls)
-    assert all(c["residual_block_mode"] == 0 for c in calls)
+    assert all(c["residual_block_mode"] == 1 for c in calls)
     assert calls[1]["attention_out_dtype"] == torch.bfloat16
     assert calls[1]["k_dequant_scale"] is ks
 
