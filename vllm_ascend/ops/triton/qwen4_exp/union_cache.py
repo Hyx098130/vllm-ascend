@@ -68,14 +68,14 @@ def _scale(byte):
 
 
 @triton.jit
-def _restore_pages(pages, k, v, ks, vs, out_k, out_v, DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr):
+def _restore_pages(pages, k, v, ks, vs, out_k, out_v, PAGE_STRIDE: tl.constexpr, DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr):
     tile = tl.program_id(0)
     dst_page = tile // (128 // ROWS)
     src_page = tl.load(pages + dst_page).to(tl.int64)
     row = tile % (128 // ROWS) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, WIDTH)
     src_row = src_page * 128 + row
-    src = src_row[:, None] * DIM + col[None, :]
+    src = src_page * PAGE_STRIDE + row[:, None] * DIM + col[None, :]
     mask = col[None, :] < DIM
     key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
     value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
@@ -157,7 +157,8 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations):
         dim = k.shape[-1]
         width = triton.next_power_of_2(dim)
         _restore_pages[(n * 4,)](
-            pages, k.view(torch.uint8), v.view(torch.uint8), ks, vs, out_k, out_v, DIM=dim, WIDTH=width, ROWS=32
+            pages, k.view(torch.uint8), v.view(torch.uint8), ks, vs, out_k, out_v,
+            PAGE_STRIDE=k.stride(0), DIM=dim, WIDTH=width, ROWS=32
         )
         rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
         if rows:

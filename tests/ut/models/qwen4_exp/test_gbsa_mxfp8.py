@@ -43,9 +43,9 @@ def test_mxfp8_scale_regions_and_views(monkeypatch, head_dim):
         assert ks.shape == (6, 128, 1, head_dim // 32)
         assert vs.shape == (6, 2, 1, head_dim * 2)
         assert ks.is_contiguous() and vs.is_contiguous()
-        assert k.is_contiguous() and v.is_contiguous()
-        assert v.data_ptr() >= k.data_ptr() + k.numel()
-        assert ks.data_ptr() >= v.data_ptr() + v.numel()
+        assert k.stride(0) == v.stride(0) >= 2 * k[0].numel()
+        assert v.data_ptr() == k.data_ptr() + k[0].numel()
+        assert ks.data_ptr() >= v[-1].data_ptr() + v[-1].numel()
         assert vs.data_ptr() >= ks.data_ptr() + ks.numel()
         ks.fill_(123)
         vs.fill_(125)
@@ -59,23 +59,26 @@ def test_mxfp8_scale_regions_and_views(monkeypatch, head_dim):
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
         shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
         page_bytes = src[0].numel() * src.element_size()
-        assert shape[0] == 1 and page_bytes == src.stride(0) * src.element_size()
+        assert shape[0] == 1
+        stride = src.stride(0) * src.element_size()
+        dense = stride == page_bytes
         local: list[int] = []
         remote: list[int] = []
         lengths: list[int] = []
         MooncakePullRecvingThread._append_block_transfer_addresses(
-            MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=True),
+            MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=dense),
             dst.data_ptr(),
             src.data_ptr(),
             dst.stride(0) * dst.element_size(),
-            page_bytes,
+            stride,
             page_bytes,
             local,
             remote,
             lengths,
         )
-        assert local == [dst[4].data_ptr()] and remote == [src[0].data_ptr()]
-        assert lengths == [2 * page_bytes]
+        assert local == [dst[i].data_ptr() for i in ([4] if dense else [4, 5])]
+        assert remote == [src[i].data_ptr() for i in ([0] if dense else [0, 1])]
+        assert lengths == ([2 * page_bytes] if dense else [page_bytes, page_bytes])
         src[:2].view(torch.uint8).fill_(tag)
         dst[4:6].view(torch.uint8).copy_(src[:2].view(torch.uint8))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
@@ -321,7 +324,7 @@ def test_mixed_mxfp8_skip_layer_descriptors_zeroer_and_reuse_guard(monkeypatch):
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     mx_tensors = [t for t in config.kv_cache_tensors if set(t.layers) <= {main_layers[0], main_layers[2]}]
     assert [t.layers for t in mx_tensors] == [[main_layers[0]], [main_layers[2]]]
-    key_offset = layout.region("qsa_key").offset
+    key_offset = layout.region("r0").offset
     assert mx_tensors[0].offset == key_offset
     assert mx_tensors[1].offset == key_offset + 2 * layout.slot_backing_size
 
