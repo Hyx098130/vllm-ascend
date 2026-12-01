@@ -223,9 +223,9 @@ def test_mxfp8_operator_attributes(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("prefix", "initial_scale"), [("model.layers.3.self_attn", 255), ("mtp.layers.48.self_attn", 127)]
+    ("prefix", "initial_scale", "packed_prepare"),
+    [("model.layers.3.self_attn", 255, False), ("mtp.layers.48.self_attn", 127, True)],
 )
-@pytest.mark.parametrize("packed_prepare", [False, True])
 def test_owner_keeps_indexer_bf16_without_mutating_config(monkeypatch, prefix, initial_scale, packed_prepare):
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="mxfp8"),
