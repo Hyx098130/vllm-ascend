@@ -85,6 +85,8 @@ def _restore_pages(
     vs,
     out_k,
     out_v,
+    K_PAGE_STRIDE: tl.constexpr,
+    V_PAGE_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -105,9 +107,11 @@ def _restore_pages(
         key = _decode_e2m1(tl.load(k + src, mask, other=0), odd)
         value = _decode_e2m1(tl.load(v + src, mask, other=0), odd)
     else:
-        src = src_row[:, None] * DIM + col[None, :]
-        key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        offset = (row[:, None] * HEADS + head) * DIM + col[None, :]
+        key_bytes = tl.load(k + src_page * K_PAGE_STRIDE + offset, mask, other=0)
+        value_bytes = tl.load(v + src_page * V_PAGE_STRIDE + offset, mask, other=0)
+        key = key_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        value = value_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     group = tl.arange(0, WIDTH // 32)
     key_scale = _scale(
         tl.load(ks + src_row[:, None] * (DIM // 32) + group[None, :], group[None, :] < DIM // 32, other=127)
@@ -216,6 +220,8 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations):
             vs,
             out_k,
             out_v,
+            K_PAGE_STRIDE=k.stride(0),
+            V_PAGE_STRIDE=v.stride(0),
             HEADS=heads,
             DIM=dim,
             WIDTH=width,

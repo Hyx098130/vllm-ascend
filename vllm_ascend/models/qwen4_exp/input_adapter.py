@@ -352,7 +352,9 @@ class Qwen4ExpPreparedInputAdapter:
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         num_kv_heads = int(layer.num_kv_heads)
-        field, mode = gbsa_metadata_mode(getattr(layer, "kv_cache_dtype", None))
+        cache_dtype = getattr(layer, "kv_cache_dtype", None)
+        field, mode = gbsa_metadata_mode(cache_dtype)
+        explicit_residuals = cache_dtype == "mxfp4"
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
         if graph_offsets is not None:
@@ -375,6 +377,15 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
+        if cache_dtype == "mxfp8" and getattr(layer.indexer, "skip_topk", False):
+            # The saved LI-v2 selection determines the draft step's schedule.
+            # Populate persistent offsets before leaving the prepared path.
+            if graph_cu_q is not None and graph_offsets is not None:
+                if main.max_query_len == 1 and rows == requests:
+                    torch.arange(requests + 1, out=graph_cu_q)
+                else:
+                    graph_cu_q.copy_(graph_offsets)
+            return
         max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
         signature = (
             field,
@@ -408,7 +419,7 @@ class Qwen4ExpPreparedInputAdapter:
             positions.add(1).clamp_min(0),
             raw.seq_lens[token_to_req.to(torch.int64)],
         ).to(torch.int32)
-        full_group_boundary = visible + (GBSA_COMPRESS_RATIO - 1) if mode else visible
+        full_group_boundary = visible + (GBSA_COMPRESS_RATIO - 1) if explicit_residuals else visible
         counts = full_group_boundary.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         # Metadata generation consumes the GBSA geometry and counts.  Selected
@@ -423,7 +434,15 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = visible
         else:
             kv_lengths = raw.seq_lens
+        # FULL graph slots can reserve more queries than a padded request has KV.
+        # Keep storage offsets for indexing and pass the usable causal span separately.
+        used_q = (
+            torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
+            if cache_dtype == "mxfp8" and request_layout
+            else None
+        )
         common = dict(
+            seqused_q=used_q,
             cu_seqlens_q=cu_q,
             seqused_kv=kv_lengths,
             layout_q="TND",
@@ -432,7 +451,7 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=1,
             quant_mode=mode,
             softmax_precision=0,
-            residual_block_mode=0 if mode else 1,
+            residual_block_mode=0 if explicit_residuals else 1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(

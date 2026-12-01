@@ -103,7 +103,7 @@ def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads)
     ptrs = [_Pointer(x.ravel()) for x in (pages, k, v, ks, vs, out_k, out_v)]
     width = 1 << (dim - 1).bit_length()
     for grid in np.ndindex(len(pages) * 4, heads):
-        env["_restore_pages"](*ptrs, heads, dim, width, 32, True)
+        env["_restore_pages"](*ptrs, k.strides[0], v.strides[0], heads, dim, width, 32, True)
 
     # The two projection views have independent, non-dense head/column strides.
     k_base = rng.normal(size=(3, heads * 2, dim)).astype(np.float32)

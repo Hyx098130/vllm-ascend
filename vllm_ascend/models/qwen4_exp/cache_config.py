@@ -117,7 +117,7 @@ class Qwen4KVCacheLayout:
 
     def region_name_for_owner(self, layer_name: str) -> str:
         owner = self.owner(layer_name)
-        if isinstance(owner.spec, QSAMXSpec):
+        if isinstance(owner.spec, QSAMXFP4Spec):
             return "qsa_key"
         return {
             QSA_MAIN: "r0",
@@ -316,18 +316,18 @@ def build_qwen4_kv_cache_layout(
     ]
     cursor = state_stride * num_blocks
     mx_specs = [spec for _, spec in role_members[QSA_MAIN] if isinstance(spec, QSAMXSpec)]
-    mx_pages = [_qsa_main_page_bytes(spec) for spec in mx_specs]
-    shared_dense = len(mx_pages) == len(main_pages) and len(set(mx_pages)) == 1
-    if mx_specs:
+    c4_pages = [_qsa_main_page_bytes(spec) for spec in mx_specs if isinstance(spec, QSAMXFP4Spec)]
+    shared_dense = len(c4_pages) == len(main_pages) and len(set(c4_pages)) == 1
+    if c4_pages:
         # Aliasing by manager block ID is safe only with matching pitches in
-        # every slot. Mixed layouts retain the original GDN/BF16 page bank.
+        # every slot. C8 and BF16 use the interleaved page bank.
         if shared_dense:
             regions = []
             cursor = 0
         for index, (pool, state, state_bytes) in enumerate(
             (("qsa_key", "r1", conv_bytes), ("qsa_value", "r2", max_ssm_bytes))
         ):
-            page_bytes = max(pair[index] for pair in mx_pages)
+            page_bytes = max(pair[index] for pair in c4_pages)
             cursor = round_up(cursor, alignment)
             regions.append(SlabRegion(pool, cursor, page_bytes, num_blocks))
             pool_offset = cursor
@@ -795,19 +795,34 @@ def get_qwen4_exp_kv_cache_config(
 
 def make_qsa_mxfp_views(raw_slab, kv_cache_spec, qwen4_cache_layout, slot_offset, num_blocks, kernel_block_size):
     pages = num_blocks * kv_cache_spec.block_size // kernel_block_size
-    payload = tuple(
-        make_slab_view(
+    if isinstance(kv_cache_spec, QSAMXFP4Spec):
+        payload = tuple(
+            make_slab_view(
+                raw_slab,
+                dtype=kv_cache_spec.dtype,
+                num_blocks=pages,
+                item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width // kv_cache_spec.values_per_byte),
+                storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
+            )
+            for name, width in (
+                ("qsa_key", kv_cache_spec.head_size),
+                ("qsa_value", kv_cache_spec.head_size_v),
+            )
+        )
+    else:
+        region = qwen4_cache_layout.region("r0")
+        payload = make_qsa_kernel_page_cache(
             raw_slab,
             dtype=kv_cache_spec.dtype,
-            num_blocks=pages,
-            item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width // kv_cache_spec.values_per_byte),
-            storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
+            num_blocks=num_blocks,
+            manager_block_size=kv_cache_spec.block_size,
+            kernel_block_size=kernel_block_size,
+            num_kv_heads=kv_cache_spec.num_kv_heads,
+            head_size=kv_cache_spec.head_size,
+            head_size_v=kv_cache_spec.head_size_v,
+            storage_offset=slot_offset + region.offset,
+            block_stride=region.block_stride,
         )
-        for name, width in (
-            ("qsa_key", kv_cache_spec.head_size),
-            ("qsa_value", kv_cache_spec.head_size_v),
-        )
-    )
     scale_views = []
     for name, shape in (
         (

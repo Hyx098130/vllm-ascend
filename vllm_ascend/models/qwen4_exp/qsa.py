@@ -655,11 +655,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             return output[:num_tokens]
 
         cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
-        field, mode = gbsa_metadata_mode(self.kv_cache_dtype)
-        # Reused MTP selection can retain older residual positions. Use the
-        # per-row contract when the unquantized kernel derives residuals.
-        reuse_selection = not mode and getattr(layer.indexer, "skip_topk", False)
-        if reuse_selection:
+        field, _ = gbsa_metadata_mode(self.kv_cache_dtype)
+        # A draft step can reuse earlier top-k indices while its positions advance.
+        # The implicit residual modes use the saved per-row visibility.
+        reuse_selection = self.kv_cache_dtype != "mxfp4" and getattr(layer.indexer, "skip_topk", False)
+        saved_row_lengths = (
+            self.kv_cache_dtype == "mxfp8"
+            and reuse_selection
+            and attn_metadata.max_query_len == 1
+            and query.shape[0] == attn_metadata.block_table.shape[0]
+        )
+        if saved_row_lengths:
+            cu_q = torch.arange(query.shape[0] + 1, device=query.device, dtype=torch.int64)
+        elif reuse_selection:
             cu_q = None
         result = self._ordinary_gbsa(
             query[:num_tokens],
@@ -671,6 +679,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             output[:num_tokens],
             query_start_loc=cu_q,
+            saved_row_lengths=saved_row_lengths,
             max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
             prepared_metadata=None if reuse_selection else getattr(attn_metadata, field, None),
         )
