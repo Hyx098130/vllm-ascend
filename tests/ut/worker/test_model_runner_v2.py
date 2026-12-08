@@ -2430,7 +2430,7 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
 
     _, views, layer, runner, _ = _c8_packet(ratio=1)
     dense = views[3]
-    dedicated = torch.full_like(dense, 37)
+    dedicated = torch.zeros_like(dense)
 
     class QSA:
         def get_mxfp_v_scale_cache_entry(self):
@@ -2438,6 +2438,8 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
 
     runner.compilation_config.static_forward_context["qsa"] = QSA()
     runner._fill_c8_mxfp_v_scale_caches()
+    assert torch.equal(dedicated, dense)
+    dedicated.fill_(37)  # Only page reuse must leave dedicated scales untouched.
     assert len(runner._c8_mxfp_v_scale_caches) == 2
     runner.device = torch.device("cpu")
     runner.attn_groups = []
